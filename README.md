@@ -1,5 +1,19 @@
 # Xera Company Backend [1.60 - 1.75, Steam + Quest]
 
+> [!NOTE]
+> **EDIT (December 23rd 2026)**
+>
+> Are you looking for an animal company copy with a gore system and other custom content? Play **Xera Company 2** now!
+>
+> - Discord: https://discord.gg/BV3NqzQrSs
+> - itch.io: https://0x11xera.itch.io/xera-company-2
+
+> [!WARNING]
+> Don't trust any other Xera company games. They are not made by me and just want to use my name to get players.
+
+
+
+
 Open source, Nakama-free revival backend for **Animal Company 1.60 - 1.75**
 
 Just a little gift to the community because people like to copy my stuff, so I would rather just let everyone use it 🤷‍♂️
