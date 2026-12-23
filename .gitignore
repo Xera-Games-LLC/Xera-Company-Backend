@@ -1,0 +1,9 @@
+.DS_Store
+__pycache__/
+.pytest_cache/
+.venv/
+.env
+*.db
+*.db-shm
+*.db-wal
+.jwt_secret*

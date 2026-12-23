@@ -1,6 +1,8 @@
 """
-Xera Company Private Server, by Juelz Irons
+YAACC (Yet Another Animal Company Copy) - private server backend
 For AC 1.60 - 1.75 (Quest AND Steam supported!)
+
+Based on the Xera Company Private Server, by Juelz Irons.
 
 This is months of Animal Company RE work, released free for everyone.
 If you use this, please star the repo! it costs nothing and helps a ton:
@@ -10,13 +12,14 @@ I highly reccomend using PythonAnywhere for this.
 I will not support people in setting up the server or redirecting animal company to their backend, thats on you.
 """
 
-from flask import Flask, request, jsonify, g, send_file
+from flask import Flask, request, jsonify, g, send_file, render_template_string
 import json
 import secrets
 import base64
 import time
 import sqlite3
 import hashlib
+import hmac
 import os
 import threading
 import requests as http_requests
@@ -24,6 +27,18 @@ from datetime import datetime, timezone, timedelta
 import pytz
 
 app = Flask(__name__)
+
+SERVER_NAME    = "YAACC"
+SERVER_TITLE   = "Yet Another Animal Company Copy"
+SERVER_VERSION = "1.0.0"
+
+def env(name, default=""):
+    """Read YAACC_<name>, falling back to the older XERA_<name>."""
+    return os.environ.get(f"YAACC_{name}") or os.environ.get(f"XERA_{name}") or default
+
+def env_set(name):
+    """Read a comma separated setting as a set of strings."""
+    return {v.strip() for v in env(name).split(",") if v.strip()}
 
 
 # +-------------------------------------------------------------------------+
@@ -35,33 +50,76 @@ app = Flask(__name__)
 
 
 # ---- Access control ---------------------------------------------------
-# Usernames that get developer/admin menu in-game.
-DEV_USERNAMES           = {"juelzirons"}
+# Every setting here can be set with a YAACC_* environment variable, or you
+# can edit the defaults directly.
 
-# Usernames that are blocked from the server entirely.
-BANNED_USERNAMES        = {"NONE", "NONE", "NONE", "NONE", "NONE"}
+# Your in-game username. Shown to other players as "<name> [OWNER]".
+OWNER_USERNAME          = env("OWNER_USERNAME")
 
-# IP addresses that are blocked from the server entirely. Add IPs as strings,
-BANNED_IPS              = {""}
+# Usernames that always get every research node unlocked.
+DEV_USERNAMES           = env_set("DEV_USERNAMES")
+
+# Usernames / IPs blocked entirely. For banning players while the server is
+# running, use the /admin page instead.
+BANNED_USERNAMES        = env_set("BANNED_USERNAMES")
+BANNED_IPS              = env_set("BANNED_IPS")
 
 # The one IP that's allowed to use the in-game dev menu and that triggers
-# the debug webhook below. Set this to your own IP.
-DEV_IP                  = "127.0.0.1"
+# the debug webhook below. Empty means nobody.
+DEV_IP                  = env("DEV_IP")
 
 # ---- Secrets (set these via environment variables, see note above) ----
 # Random string you invent yourself; required in the `X-Dev-Secret` header
 # to call the /AddUserToDevMenu and /RemoveUserFromDevMenu endpoints.
-DISCORD_DEV_SECRET      = os.environ.get("XERA_DISCORD_DEV_SECRET", "")
+# Those endpoints are disabled while this is empty.
+DISCORD_DEV_SECRET      = env("DISCORD_DEV_SECRET")
 
 # Access token used to verify Meta/Oculus platform-integrity attestation.
-META_ACCESS_TOKEN       = os.environ.get("XERA_META_ACCESS_TOKEN", "")
+META_ACCESS_TOKEN       = env("META_ACCESS_TOKEN")
 
 # Discord webhook URL that receives a live feed of requests/responses from
 # DEV_IP when DEBUG_WEBHOOK_ENABLED is True. Leave the env var unset (empty)
 # to effectively disable it even if DEBUG_WEBHOOK_ENABLED is True.
-DEBUG_WEBHOOK_URL       = os.environ.get("XERA_DEBUG_WEBHOOK_URL", "")
+DEBUG_WEBHOOK_URL       = env("DEBUG_WEBHOOK_URL")
 
-DISCORD_DEV_DB_PATH     = os.path.join(os.path.dirname(os.path.abspath(__file__)), "discord_devs.db")
+# Password for the /admin page and API. Admin is disabled while this is empty.
+ADMIN_SECRET            = env("ADMIN_SECRET")
+
+# Where databases and the generated token key are kept.
+DATA_DIR                = env("DATA_DIR", os.path.dirname(os.path.abspath(__file__)))
+
+DISCORD_DEV_DB_PATH     = os.path.join(DATA_DIR, "discord_devs.db")
+
+def _load_jwt_secret():
+    """Key that signs login tokens. Generated once and saved so that logins
+    survive restarts and are shared by all worker processes."""
+    configured = env("JWT_SECRET")
+    if configured:
+        return configured.encode()
+    path = os.path.join(DATA_DIR, ".jwt_secret")
+    if not os.path.exists(path):
+        # Write a private temp file, then link it into place: only one worker
+        # can win, and nobody can ever read a half-written key.
+        tmp = f"{path}.{secrets.token_hex(8)}"
+        fd  = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(secrets.token_hex(32))
+        try:
+            os.link(tmp, path)
+        except FileExistsError:
+            pass
+        finally:
+            os.unlink(tmp)
+    with open(path) as f:
+        return f.read().strip().encode()
+
+JWT_SECRET              = _load_jwt_secret()
+ACCESS_TOKEN_SECONDS    = 24 * 3600
+REFRESH_TOKEN_SECONDS   = 30 * 24 * 3600
+
+def secret_matches(given, expected):
+    """Constant-time compare. An unset secret never matches anything."""
+    return bool(expected) and hmac.compare_digest(given.encode(), expected.encode())
 
 def _discord_dev_db():
     conn = sqlite3.connect(DISCORD_DEV_DB_PATH)
@@ -88,6 +146,28 @@ def is_discord_dev(username):
 DEBUG_WEBHOOK_ENABLED   = True
 
 # ---- Currency / economy settings ---------------------------------------
+# When players get unlimited money and research:
+#   "always"  - all the time (default)
+#   "weekend" - Saturday and Sunday, US Eastern time
+#   "never"   - normal economy, players earn everything
+UNLIMITED_MODE          = env("UNLIMITED_MODE", "always").lower()
+
+# Daily login rewards. Each day in a row moves one step along the list, and
+# the last step repeats. Missing a day starts over from the first.
+LOGIN_REWARDS = [
+    {"hard": 100},
+    {"hard": 150},
+    {"hard": 200, "research": 2},
+    {"hard": 250},
+    {"hard": 300, "research": 3},
+    {"hard": 400},
+    {"hard": 750, "research": 10, "soft": 2500},
+]
+
+# How many items finish each scavenger hunt, by hunt ID. Hunts not listed
+# here still track items but can never be completed.
+SCAVENGER_HUNT_SIZES    = {}
+
 EST_TIMEZONE            = pytz.timezone("America/New_York")
 
 # Balances players are set to while "weekend mode" is active (see
@@ -105,16 +185,14 @@ WEEKDAY_STARTING_SOFT     = 100
 # +-------------------------------------------------------------------------+
 # ✦  WEEKEND CHECK                                                         ✦
 # +-------------------------------------------------------------------------+
-# Controls whether WEEKEND_* balances (see SERVER CONFIG above) are active.
-# Currently hardcoded to always return True. Swap in the commented-out
-# version below if you want it to actually only be true on Sat/Sun in EST.
+# Controls whether WEEKEND_* balances are active. See UNLIMITED_MODE above.
 
 def is_weekend_est():
+    if UNLIMITED_MODE == "never":
+        return False
+    if UNLIMITED_MODE == "weekend":
+        return datetime.now(EST_TIMEZONE).weekday() >= 5
     return True
-
-# def is_weekend_est():
-#     now_est = datetime.now(EST_TIMEZONE)
-#     return now_est.weekday() >= 5
 
 
 # +-------------------------------------------------------------------------+
@@ -123,10 +201,9 @@ def is_weekend_est():
 
 @app.after_request
 def debug_webhook(response):
-    if not DEBUG_WEBHOOK_ENABLED:
+    if not (DEBUG_WEBHOOK_ENABLED and DEBUG_WEBHOOK_URL and DEV_IP):
         return response
-    ip = request.headers.get("X-Forwarded-For", request.remote_addr)
-    if ip != DEV_IP:
+    if get_client_ip() != DEV_IP:
         return response
     try:
         body = request.get_data(as_text=True)
@@ -167,9 +244,8 @@ def debug_webhook(response):
 
 @app.before_request
 def enforce_ip_ban():
-    ip = request.headers.get("X-Forwarded-For", request.remote_addr)
-    if ip in BANNED_IPS:
-        return jsonify({"error": "banned", "message": "You have been IP banned from Xera Company. Boo hoo"}), 403
+    if get_client_ip() in BANNED_IPS:
+        return jsonify({"error": "banned", "message": f"You have been IP banned from {SERVER_NAME}. Boo hoo"}), 403
 
 
 # +-------------------------------------------------------------------------+
@@ -178,19 +254,19 @@ def enforce_ip_ban():
 
 # Local file paths - these are computed automatically, no need to touch them.
 SCRIPT_DIR      = os.path.dirname(os.path.abspath(__file__))
-DB_PATH         = os.path.join(SCRIPT_DIR, "Data.db")
+DB_PATH         = os.path.join(DATA_DIR, "Data.db")
 ITEMS_PATH      = os.path.join(SCRIPT_DIR, "items.json")
 GAME_DATA_PATH  = os.path.join(SCRIPT_DIR, "game-data-prod.zip")
 
-# Public URL where the client downloads game-data-prod.zip from. Update this
-# to wherever you're actually hosting the server.
-GAME_DATA_URL   = os.environ.get("XERA_GAME_DATA_URL", "https://juelz.pythonanywhere.com/game-data-prod.zip")
+# Public URL where the client downloads game-data-prod.zip from. Leave empty
+# to serve the copy next to this file from this same server.
+GAME_DATA_URL   = env("GAME_DATA_URL")
 
 # Photon (Exit Games) multiplayer app IDs. Get your own from
 # https://dashboard.photonengine.com if you're standing up your own server -
 # reusing someone else's will fight over the same connection quota.
-PHOTON_APP_ID       = os.environ.get("XERA_PHOTON_APP_ID", "")
-PHOTON_VOICE_APP_ID = os.environ.get("XERA_PHOTON_VOICE_APP_ID", "")
+PHOTON_APP_ID       = env("PHOTON_APP_ID")
+PHOTON_VOICE_APP_ID = env("PHOTON_VOICE_APP_ID")
 
 
 # +-------------------------------------------------------------------------+
@@ -317,6 +393,40 @@ def init_db():
             user_id    TEXT PRIMARY KEY,
             last_reset TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS friends (
+            user_id     TEXT NOT NULL,
+            friend_id   TEXT NOT NULL,
+            state       INTEGER NOT NULL,
+            update_time TEXT NOT NULL,
+            PRIMARY KEY (user_id, friend_id)
+        );
+        CREATE TABLE IF NOT EXISTS notifications (
+            seq         INTEGER PRIMARY KEY AUTOINCREMENT,
+            id          TEXT NOT NULL UNIQUE,
+            user_id     TEXT NOT NULL,
+            subject     TEXT NOT NULL,
+            content     TEXT NOT NULL DEFAULT '{}',
+            code        INTEGER NOT NULL,
+            sender_id   TEXT NOT NULL DEFAULT '',
+            create_time TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS notifications_user ON notifications (user_id, seq);
+        CREATE TABLE IF NOT EXISTS bans (
+            user_id    TEXT PRIMARY KEY,
+            reason     TEXT NOT NULL DEFAULT '',
+            expires_at INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS activity (
+            user_id   TEXT PRIMARY KEY,
+            last_seen INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS login_streaks (
+            user_id  TEXT PRIMARY KEY,
+            last_day TEXT NOT NULL,
+            streak   INTEGER NOT NULL,
+            best     INTEGER NOT NULL
+        );
     """)
     try:
         cur.execute("SELECT fish_currency FROM wallets LIMIT 1")
@@ -392,7 +502,11 @@ def parse_rpc_payload(req):
 def b64url(obj):
     return base64.urlsafe_b64encode(json.dumps(obj, separators=(",", ":")).encode()).decode().rstrip("=")
 
-def make_jwt(user_id, username):
+def _sign(data):
+    digest = hmac.new(JWT_SECRET, data.encode(), hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(digest).decode().rstrip("=")
+
+def make_jwt(user_id, username, refresh=False):
     now = int(time.time())
     header  = {"alg": "HS256", "typ": "JWT"}
     payload = {
@@ -400,26 +514,74 @@ def make_jwt(user_id, username):
         "uid": user_id,
         "usn": username,
         "vrs": {"clientUserAgent": "MetaQuest 1.61.2.0000_5edcbd98", "loginType": "meta_quest"},
-        "exp": now + 7200,
+        "exp": now + (REFRESH_TOKEN_SECONDS if refresh else ACCESS_TOKEN_SECONDS),
         "iat": now,
     }
-    return f"{b64url(header)}.{b64url(payload)}.{secrets.token_urlsafe(32)}"
+    if refresh:
+        payload["rfr"] = True
+    unsigned = f"{b64url(header)}.{b64url(payload)}"
+    return f"{unsigned}.{_sign(unsigned)}"
 
-def extract_uid_from_token():
-    auth  = request.headers.get("Authorization", "")
-    token = auth.replace("Bearer ", "").strip()
-    if not token:
-        return None
+def verify_jwt(token, refresh=False):
+    """Return the user ID from a token we signed, or None if it is forged,
+    expired, or the wrong kind."""
     try:
-        payload_b64  = token.split(".")[1]
+        unsigned, signature = token.rsplit(".", 1)
+        if not hmac.compare_digest(signature.encode(), _sign(unsigned).encode()):
+            return None
+        payload_b64  = unsigned.split(".")[1]
         payload_b64 += "=" * (-len(payload_b64) % 4)
         payload      = json.loads(base64.urlsafe_b64decode(payload_b64))
-        return payload.get("uid")
+        if payload["exp"] < time.time() or payload.get("rfr", False) != refresh:
+            return None
+        return payload["uid"]
     except Exception:
         return None
 
+def extract_uid_from_token():
+    auth = request.headers.get("Authorization", "")
+    if not auth.startswith("Bearer "):
+        return None
+    return verify_jwt(auth[len("Bearer "):].strip())
+
+def display_name(username):
+    if OWNER_USERNAME and username.lower() == OWNER_USERNAME.lower():
+        return f"{username} [OWNER]"
+    return username
+
+def session_response(user_id, username):
+    display = display_name(username)
+    return jsonify({
+        "token":         make_jwt(user_id, display),
+        "refresh_token": make_jwt(user_id, display, refresh=True),
+    })
+
+def to_amount(value):
+    """Turn a client-supplied number into an int that is never negative, so a
+    negative price can't be used to mint currency."""
+    try:
+        return min(max(0, int(value)), 10**12)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+def to_int(value, default=0):
+    try:
+        return max(-10**12, min(int(value), 10**12))
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+def add_currency(user_id, soft=0, hard=0, research=0):
+    fetch_wallet(user_id)
+    get_db().execute(
+        "UPDATE wallets SET soft_currency = MAX(0, soft_currency + ?), hard_currency = MAX(0, hard_currency + ?),"
+        " research_points = MAX(0, research_points + ?) WHERE user_id = ?",
+        (soft, hard, research, user_id))
+
 def get_client_ip():
     return request.headers.get("X-Forwarded-For", request.remote_addr)
+
+def is_dev_ip():
+    return bool(DEV_IP) and get_client_ip() == DEV_IP
 
 def get_or_create_user(custom_id, username):
     db  = get_db()
@@ -602,14 +764,25 @@ ITEMS_CATALOG  = None
 RESEARCH_NODES = None
 AVATAR_ITEMS   = None
 
+RESEARCH_PRICES = {}
+UPGRADES       = {}
+
+def _load_json(filename):
+    path = os.path.join(SCRIPT_DIR, filename)
+    if not os.path.exists(path):
+        return None
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
 def load_items_catalog():
     global ITEMS_CATALOG, RESEARCH_NODES, AVATAR_ITEMS
 
-    if os.path.exists(ITEMS_PATH):
-        with open(ITEMS_PATH, "r") as f:
-            ITEMS_CATALOG = json.load(f)
-    else:
-        ITEMS_CATALOG = []
+    ITEMS_CATALOG = _load_json("items.json") or _load_json("econ_gameplay_items.json") or []
+
+    # Research prices: item blueprints and the skill tree.
+    RESEARCH_PRICES.update({i["id"]: i["unlockPrice"] for i in ITEMS_CATALOG if i.get("unlockPrice")})
+    RESEARCH_PRICES.update({n["id"]: n.get("price", 0) for n in _load_json("econ_skill_tree.json") or []})
+    UPGRADES.update({u["id"]: u for u in (_load_json("econ_upgrades.json") or {}).get("upgrades", [])})
 
     research_path = ITEMS_PATH.replace("items.json", "econ_research_nodes.json")
     if os.path.exists(research_path):
@@ -637,7 +810,7 @@ def get_avatar_item_price(item_id):
 def get_research_node_price(node_id):
     if RESEARCH_NODES and node_id in RESEARCH_NODES:
         return RESEARCH_NODES[node_id].get("price", 0)
-    return 0
+    return RESEARCH_PRICES.get(node_id, 0)
 
 load_items_catalog()
 
@@ -686,18 +859,18 @@ def unlock_all_research_nodes(user_id):
 # +-------------------------------------------------------------------------+
 
 def _authenticate(custom_id, username):
-    BAN_MESSAGE = "You have been banned from Xera Company. Boo hoo"
+    BAN_MESSAGE = f"You have been banned from {SERVER_NAME}. Boo hoo"
     if username.lower() in {u.lower() for u in BANNED_USERNAMES}:
         return None, jsonify({"error": "banned", "message": BAN_MESSAGE}), 403
 
-    is_owner = username.lower() == "juelzirons"
     is_dev   = username.lower() in {u.lower() for u in DEV_USERNAMES}
-    display  = "Xera [OWNER]" if is_owner else username
 
     if not custom_id:
         custom_id = hashlib.md5(username.encode()).hexdigest()
 
     user_id = get_or_create_user(custom_id, username)
+    if active_ban(user_id):
+        return None, ban_response(user_id), 403
 
     unlock_all_avatar_items(user_id)
     if is_weekend_est() or is_dev:
@@ -705,9 +878,9 @@ def _authenticate(custom_id, username):
     else:
         maybe_reset_weekly_currency(user_id)
 
-    token   = make_jwt(user_id, display)
-    refresh = make_jwt(user_id, display)
-    return user_id, jsonify({"token": token, "refresh_token": refresh}), 200
+    grant_login_reward(user_id)
+    touch_activity(user_id)
+    return user_id, session_response(user_id, username), 200
 
 @app.route("/v2/account/authenticate/custom", methods=["POST", "GET"])
 def authenticate_custom():
@@ -767,14 +940,14 @@ def authenticate_email():
 
 @app.route("/v2/account/session/refresh", methods=["POST", "GET"])
 def session_refresh():
-    user_id = extract_uid_from_token()
-    if not user_id:
-        uid = secrets.token_hex(16)
-        return jsonify({"token": make_jwt(uid, "Unknown"), "refresh_token": make_jwt(uid, "Unknown")})
-    user     = fetch_user(user_id)
-    username = user["username"] if user else "Unknown"
-    display  = "Xera [OWNER]" if username == "JuelzIrons" else username
-    return jsonify({"token": make_jwt(user_id, display), "refresh_token": make_jwt(user_id, display)})
+    # The client sends its refresh token in the body.
+    user_id = verify_jwt(str(safe_json_body(request).get("token", "")), refresh=True) or extract_uid_from_token()
+    user    = fetch_user(user_id) if user_id else None
+    if not user:
+        return jsonify({"error": "unauthorized", "message": "Session expired, log in again"}), 401
+    if active_ban(user_id):
+        return ban_response(user_id), 403
+    return session_response(user_id, user["username"])
 
 @app.route("/v2/session/logout", methods=["POST"])
 def session_logout():
@@ -943,7 +1116,7 @@ def get_account():
     if not user:
         return jsonify({"error": "user not found"}), 404
     wallet   = fetch_wallet(user_id)
-    is_dev   = get_client_ip() == DEV_IP or is_discord_dev(user["username"])
+    is_dev   = is_dev_ip() or is_discord_dev(user["username"])
     return jsonify({
         "user": {
             "id":          user["user_id"],
@@ -961,7 +1134,9 @@ def get_account():
 @app.route("/v2/user",  methods=["GET"])
 @app.route("/v2/users", methods=["GET"])
 def get_users():
-    return jsonify({"users": []})
+    if not extract_uid_from_token():
+        return jsonify({"error": "unauthorized"}), 401
+    return jsonify({"users": [serialize_user(u) for u in find_requested_users()]})
 
 @app.route("/v2/account/delete", methods=["POST", "DELETE"])
 def delete_account():
@@ -1071,7 +1246,10 @@ def storage_get_collection(collection):
 
 @app.route("/v2/storage/<collection>/<uid_param>", methods=["GET"])
 def storage_list_user(collection, uid_param):
-    rows = get_db().execute("SELECT * FROM storage WHERE user_id = ? AND collection = ?", (uid_param, collection)).fetchall()
+    # Other players can only see objects marked public (permission_read = 2).
+    min_read = 1 if extract_uid_from_token() == uid_param else 2
+    rows = get_db().execute("SELECT * FROM storage WHERE user_id = ? AND collection = ? AND permission_read >= ?",
+                            (uid_param, collection, min_read)).fetchall()
     return jsonify({"objects": [serialize_storage_object(dict(r)) for r in rows]})
 
 
@@ -1208,8 +1386,8 @@ def mining_collect():
     if not user_id:
         return jsonify({"payload": json.dumps({"succeeded": False, "errorCode": "Unknown"})})
     payload        = parse_rpc_payload(request)
-    hard_currency  = int(payload.get("hardCurrency", 0))
-    research_points = int(payload.get("researchPoints", 0))
+    hard_currency  = to_amount(payload.get("hardCurrency", 0))
+    research_points = to_amount(payload.get("researchPoints", 0))
     db = get_db()
     if not is_weekend_est() and (hard_currency or research_points):
         db.execute("UPDATE wallets SET hard_currency = hard_currency + ?, research_points = research_points + ? WHERE user_id = ?",
@@ -1229,7 +1407,7 @@ def mining_sell():
     if not user_id:
         return jsonify({"payload": json.dumps({"succeeded": False, "errorCode": "Unknown"})})
     payload     = parse_rpc_payload(request)
-    total_value = sum(item.get("value", 0) for item in payload.get("items", []))
+    total_value = sum(to_amount(item.get("value", 0)) for item in payload.get("items", []))
     db          = get_db()
     if not is_weekend_est() and total_value:
         db.execute("UPDATE wallets SET soft_currency = soft_currency + ? WHERE user_id = ?", (total_value, user_id))
@@ -1243,7 +1421,7 @@ def store_buy():
     if not user_id:
         return jsonify({"payload": json.dumps({"succeeded": False, "errorCode": "Unknown"})})
     payload  = parse_rpc_payload(request)
-    price    = int(payload.get("price", 0))
+    price    = to_amount(payload.get("price", 0))
     currency = payload.get("currency", "soft")
     db       = get_db()
     wallet   = fetch_wallet(user_id)
@@ -1263,7 +1441,7 @@ def store_buy_avatar():
         return jsonify({"payload": json.dumps({"succeeded": False, "errorCode": "Unknown"})})
     payload = parse_rpc_payload(request)
     item_id = payload.get("itemId", "")
-    price   = int(payload.get("price", 0))
+    price   = to_amount(payload.get("price", 0))
     db      = get_db()
     wallet  = fetch_wallet(user_id)
     if not is_weekend_est():
@@ -1298,7 +1476,7 @@ def wallet_update():
                        ("researchPoints","research_points"),("stashRows","stash_rows"),("stashCols","stash_cols")]:
         if field in payload:
             sets.append(f"{col} = ?")
-            vals.append(payload[field])
+            vals.append(to_amount(payload[field]))
     if sets:
         vals.append(user_id)
         db.execute(f"UPDATE wallets SET {', '.join(sets)} WHERE user_id = ?", vals)
@@ -1314,7 +1492,7 @@ def update_wallet_currency():
     if not user_id:
         return jsonify({"payload": "{}"})
     payload = parse_rpc_payload(request)
-    amount  = payload.get("amount", 0)
+    amount  = to_int(payload.get("amount", 0))
     db      = get_db()
     wallet  = fetch_wallet(user_id)
     if amount != 0 and not is_weekend_est():
@@ -1360,7 +1538,7 @@ def fish_update_wallet():
     if not user_id:
         return jsonify({"payload": json.dumps({"success": False, "balance": 0})})
     payload = parse_rpc_payload(request)
-    amount  = int(payload.get("amount", 0))
+    amount  = to_int(payload.get("amount", 0))
     db      = get_db()
     if amount != 0 and not is_weekend_est():
         db.execute("UPDATE wallets SET fish_currency = MAX(0, fish_currency + ?) WHERE user_id = ?", (amount, user_id))
@@ -1390,7 +1568,7 @@ def purchase_research_points():
     if not user_id:
         return jsonify({"payload": json.dumps({"succeeded": False, "errorCode": "Unknown"})})
     payload = parse_rpc_payload(request)
-    amount  = int(payload.get("amount", 0))
+    amount  = to_amount(payload.get("amount", 0))
     db      = get_db()
     wallet  = fetch_wallet(user_id)
     if not is_weekend_est():
@@ -1414,7 +1592,8 @@ def research_unlock():
     cost    = get_research_node_price(node_id)
     db      = get_db()
     wallet  = fetch_wallet(user_id)
-    if not is_weekend_est():
+    owned   = read_storage(user_id, "user_inventory", "research", {"nodes": []}).get("nodes", [])
+    if not is_weekend_est() and node_id not in owned:
         if wallet["research_points"] < cost:
             return jsonify({"payload": json.dumps({"succeeded": False, "errorCode": "InsufficientFunds", "wallet": serialize_wallet(wallet, user_id)})})
         db.execute("UPDATE wallets SET research_points = research_points - ? WHERE user_id = ?", (cost, user_id))
@@ -1483,6 +1662,12 @@ def purchase_upgrade():
         db.execute("""UPDATE wallets SET soft_currency = soft_currency - ?, hard_currency = hard_currency - ?,
                       stash_rows = stash_rows + ?, stash_cols = stash_cols + ? WHERE user_id = ?""",
                    (ps, ph, stash_entry["rewardRow"], stash_entry["rewardCol"], user_id))
+        db.commit()
+    price_rp = to_amount(UPGRADES.get(upgrade_id, {}).get("priceResearch", 0))
+    if price_rp and not is_weekend_est():
+        if wallet["research_points"] < price_rp:
+            return jsonify({"payload": json.dumps({"succeeded": False, "errorCode": "InsufficientFunds", "wallet": serialize_wallet(wallet, user_id)})})
+        add_currency(user_id, research=-price_rp)
         db.commit()
     upgrades_inv.setdefault("upgrades", []).append(upgrade_id)
     write_storage(user_id, "user_inventory", "upgrades", upgrades_inv)
@@ -1567,15 +1752,14 @@ def daily_missions_get_progress():
     payload  = parse_rpc_payload(request)
     date_key = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     if "missionID" in payload and "progress" in payload:
-        if not is_weekend_est():
-            db = get_db()
-            db.execute("""
-                INSERT INTO daily_mission_progress (user_id, mission_id, date_key, progress, completed)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(user_id, mission_id, date_key) DO UPDATE SET
-                    progress = excluded.progress, completed = excluded.completed
-            """, (user_id, payload["missionID"], date_key, payload.get("progress",""), 1 if payload.get("completed") else 0))
-            db.commit()
+        db = get_db()
+        db.execute("""
+            INSERT INTO daily_mission_progress (user_id, mission_id, date_key, progress, completed)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(user_id, mission_id, date_key) DO UPDATE SET
+                progress = excluded.progress, completed = excluded.completed
+        """, (user_id, payload["missionID"], date_key, payload.get("progress",""), 1 if payload.get("completed") else 0))
+        db.commit()
         return jsonify({"payload": json.dumps({"succeeded": True, "errorCode": "None"})})
     date_key = payload.get("date", date_key)
     db   = get_db()
@@ -1595,15 +1779,14 @@ def daily_missions_report_progress():
     progress   = payload.get("progress", "")
     completed  = payload.get("completed", False)
     date_key   = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    if not is_weekend_est():
-        db = get_db()
-        db.execute("""
-            INSERT INTO daily_mission_progress (user_id, mission_id, date_key, progress, completed)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(user_id, mission_id, date_key) DO UPDATE SET
-                progress = excluded.progress, completed = excluded.completed
-        """, (user_id, mission_id, date_key, progress, 1 if completed else 0))
-        db.commit()
+    db = get_db()
+    db.execute("""
+        INSERT INTO daily_mission_progress (user_id, mission_id, date_key, progress, completed)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(user_id, mission_id, date_key) DO UPDATE SET
+            progress = excluded.progress, completed = excluded.completed
+    """, (user_id, mission_id, date_key, progress, 1 if completed else 0))
+    db.commit()
     return jsonify({"payload": json.dumps({"succeeded": True, "errorCode": "None"})})
 
 @app.route("/v2/rpc/dailyMission.collect", methods=["POST", "GET"])
@@ -1680,10 +1863,15 @@ def scavenger_hunt_report_progress():
         items.append(item_id)
         db.execute("UPDATE scavenger_hunt_progress SET item_ids = ? WHERE user_id = ? AND hunt_id = ?", (json.dumps(items), user_id, hunt_id))
     else:
-        db.execute("INSERT INTO scavenger_hunt_progress (user_id, hunt_id, item_ids) VALUES (?, ?, ?)", (user_id, hunt_id, json.dumps([item_id])))
+        items = [item_id]
+        db.execute("INSERT INTO scavenger_hunt_progress (user_id, hunt_id, item_ids) VALUES (?, ?, ?)", (user_id, hunt_id, json.dumps(items)))
+    size      = SCAVENGER_HUNT_SIZES.get(hunt_id, 0)
+    completed = size > 0 and len(items) >= size
+    if completed:
+        db.execute("UPDATE scavenger_hunt_progress SET completed = 1 WHERE user_id = ? AND hunt_id = ?", (user_id, hunt_id))
     db.commit()
     wallet = fetch_wallet(user_id)
-    return jsonify({"payload": json.dumps({"succeeded": True, "completed": False, "errorCode": "None", "wallet": serialize_wallet(wallet, user_id), "rewardHardCurrency": 0})})
+    return jsonify({"payload": json.dumps({"succeeded": True, "completed": completed, "errorCode": "None", "wallet": serialize_wallet(wallet, user_id), "rewardHardCurrency": 0})})
 
 @app.route("/v2/rpc/scavengerHunt.collect", methods=["POST", "GET"])
 def scavenger_hunt_collect_reward():
@@ -1847,6 +2035,16 @@ def preferences_set_skills():
 # ✦  PRIVATE ROOMS                                                         ✦
 # +-------------------------------------------------------------------------+
 
+def _can_manage_room(room, user_id):
+    return room["owner"] == user_id or (
+        bool(room["members_can_manage"]) and user_id in json.loads(room["members"]))
+
+def _can_moderate_room(room, user_id, target_id):
+    if room["owner"] == user_id:
+        return True
+    return (bool(room["members_can_moderate"]) and user_id in json.loads(room["members"])
+            and target_id != room["owner"])
+
 def _build_room_response(db, code, succeeded=True, error="None"):
     row = db.execute("SELECT * FROM private_rooms WHERE code = ?", (code,)).fetchone()
     if not row:
@@ -1887,6 +2085,7 @@ def private_room_purchase():
     payload   = parse_rpc_payload(request)
     room_code = payload.get("roomCode","") or secrets.token_hex(4).upper()
     db        = get_db()
+    db.execute("DELETE FROM private_rooms WHERE code = ? AND expires_at < ?", (room_code, int(time.time())))
     if db.execute("SELECT * FROM private_rooms WHERE code = ?", (room_code,)).fetchone():
         return jsonify({"payload": json.dumps({"succeeded": False, "errorCode": "AlreadyOwned"})})
     db.execute("INSERT INTO private_rooms (code, owner, expires_at, members) VALUES (?, ?, ?, ?)",
@@ -1926,6 +2125,8 @@ def private_room_add_member():
     room      = db.execute("SELECT * FROM private_rooms WHERE code = ?", (room_code,)).fetchone()
     if not room:
         return jsonify({"payload": json.dumps({"succeeded": False, "errorCode": "Unknown"})})
+    if not _can_manage_room(room, user_id):
+        return jsonify({"payload": json.dumps({"succeeded": False, "errorCode": "NotOwner"})})
     members = json.loads(room["members"])
     if target_id not in members:
         members.append(target_id)
@@ -1945,6 +2146,8 @@ def private_room_remove_member():
     room      = db.execute("SELECT * FROM private_rooms WHERE code = ?", (room_code,)).fetchone()
     if not room:
         return jsonify({"payload": json.dumps({"succeeded": False, "errorCode": "Unknown"})})
+    if target_id != user_id and not _can_manage_room(room, user_id):
+        return jsonify({"payload": json.dumps({"succeeded": False, "errorCode": "NotOwner"})})
     members = json.loads(room["members"])
     if target_id in members:
         members.remove(target_id)
@@ -1965,6 +2168,8 @@ def private_room_kick():
     room      = db.execute("SELECT * FROM private_rooms WHERE code = ?", (room_code,)).fetchone()
     if not room:
         return jsonify({"payload": json.dumps({"succeeded": False, "errorCode": "Unknown"})})
+    if not _can_moderate_room(room, user_id, target_id):
+        return jsonify({"payload": json.dumps({"succeeded": False, "errorCode": "NotOwner"})})
     if clear:
         members = json.loads(room["members"])
         if target_id in members:
@@ -1986,6 +2191,8 @@ def private_room_ban():
     room      = db.execute("SELECT * FROM private_rooms WHERE code = ?", (room_code,)).fetchone()
     if not room:
         return jsonify({"payload": json.dumps({"succeeded": False, "errorCode": "Unknown"})})
+    if not _can_moderate_room(room, user_id, target_id):
+        return jsonify({"payload": json.dumps({"succeeded": False, "errorCode": "NotOwner"})})
     banned  = json.loads(room["banned_users"])
     members = json.loads(room["members"])
     if clear:
@@ -2065,26 +2272,146 @@ def mobile_abort_link():
 # ✦  FRIENDS & NOTIFICATIONS                                               ✦
 # +-------------------------------------------------------------------------+
 
+def serialize_user(user):
+    """Public view of a player. Never include IPs or device IDs here."""
+    seen = get_db().execute("SELECT last_seen FROM activity WHERE user_id = ?", (user["user_id"],)).fetchone()
+    settings = read_storage(user["user_id"], "user_preferences", "settings", {})
+    hidden   = isinstance(settings, dict) and bool(settings.get("appearOffline"))
+    return {
+        "id":          user["user_id"],
+        "username":    user["username"],
+        "lang_tag":    user["lang_tag"],
+        "metadata":    user["metadata"],
+        "online":      bool(seen) and not hidden and seen["last_seen"] > time.time() - ONLINE_SECONDS,
+        "create_time": user["create_time"],
+        "update_time": user["update_time"],
+    }
+
+def find_requested_users():
+    """Players named by the ?ids= and ?usernames= query parameters."""
+    found = {}
+    for column, param in (("user_id", "ids"), ("username", "usernames")):
+        for value in request.args.getlist(param)[:100]:
+            row = get_db().execute(f"SELECT * FROM users WHERE {column} = ? COLLATE NOCASE", (value,)).fetchone()
+            if row:
+                found[row["user_id"]] = row
+    return list(found.values())
+
+def notify(user_id, subject, content, code, sender_id=""):
+    get_db().execute(
+        "INSERT INTO notifications (id, user_id, subject, content, code, sender_id, create_time) VALUES (?,?,?,?,?,?,?)",
+        (secrets.token_hex(16), user_id, subject, json.dumps(content), code, sender_id, iso_now()))
+
+# Friend states and notification codes match Nakama's, which the client expects.
+FRIEND, INVITE_SENT, INVITE_RECEIVED, BLOCKED = 0, 1, 2, 3
+NOTIFY_FRIEND_REQUEST, NOTIFY_FRIEND_ACCEPT   = -2, -3
+NOTIFY_ANNOUNCEMENT, NOTIFY_REWARD            = 100, 101
+
+def friend_state(user_id, friend_id):
+    row = get_db().execute("SELECT state FROM friends WHERE user_id = ? AND friend_id = ?", (user_id, friend_id)).fetchone()
+    return row["state"] if row else None
+
+def set_friend_state(user_id, friend_id, state):
+    get_db().execute("""
+        INSERT INTO friends (user_id, friend_id, state, update_time) VALUES (?, ?, ?, ?)
+        ON CONFLICT(user_id, friend_id) DO UPDATE SET state = excluded.state, update_time = excluded.update_time
+    """, (user_id, friend_id, state, iso_now()))
+
 @app.route("/v2/friend",  methods=["GET"])
 @app.route("/v2/friends", methods=["GET"])
 def list_friends():
-    return jsonify({"friends": [], "cursor": ""})
+    user_id = extract_uid_from_token()
+    if not user_id:
+        return jsonify({"error": "unauthorized"}), 401
+    sql, args = "SELECT * FROM friends WHERE user_id = ?", [user_id]
+    if request.args.get("state", "").isdigit():
+        sql += " AND state = ?"
+        args.append(to_int(request.args["state"]))
+    result = []
+    for row in get_db().execute(sql + " ORDER BY state, update_time DESC", args).fetchall():
+        friend = fetch_user(row["friend_id"])
+        if friend:
+            user = serialize_user(friend)
+            user["online"] = user["online"] and row["state"] == FRIEND
+            result.append({"user": user, "state": row["state"], "update_time": row["update_time"]})
+    return jsonify({"friends": result, "cursor": ""})
 
 @app.route("/v2/friend", methods=["POST"])
 def add_friends():
+    user_id = extract_uid_from_token()
+    me      = fetch_user(user_id) if user_id else None
+    if not me:
+        return jsonify({"error": "unauthorized"}), 401
+    for other in find_requested_users():
+        other_id = other["user_id"]
+        mine     = friend_state(user_id, other_id)
+        if other_id == user_id or mine in (FRIEND, INVITE_SENT, BLOCKED) or friend_state(other_id, user_id) == BLOCKED:
+            continue
+        if mine == INVITE_RECEIVED:
+            set_friend_state(user_id, other_id, FRIEND)
+            set_friend_state(other_id, user_id, FRIEND)
+            notify(other_id, f"{me['username']} accepted your friend request", {"username": me["username"]}, NOTIFY_FRIEND_ACCEPT, user_id)
+        else:
+            set_friend_state(user_id, other_id, INVITE_SENT)
+            set_friend_state(other_id, user_id, INVITE_RECEIVED)
+            notify(other_id, f"{me['username']} wants to add you as a friend", {"username": me["username"]}, NOTIFY_FRIEND_REQUEST, user_id)
+    get_db().commit()
     return jsonify({})
 
-@app.route("/v2/friend",       methods=["DELETE"])
+@app.route("/v2/friend", methods=["DELETE"])
+def remove_friends():
+    """Unfriend, decline or cancel an invite, or unblock."""
+    user_id = extract_uid_from_token()
+    if not user_id:
+        return jsonify({"error": "unauthorized"}), 401
+    db = get_db()
+    for other in find_requested_users():
+        db.execute("DELETE FROM friends WHERE user_id = ? AND friend_id = ?", (user_id, other["user_id"]))
+        # Leave the other player's block in place if they blocked us.
+        db.execute("DELETE FROM friends WHERE user_id = ? AND friend_id = ? AND state != ?", (other["user_id"], user_id, BLOCKED))
+    db.commit()
+    return jsonify({})
+
 @app.route("/v2/friend/block", methods=["POST"])
-def manage_friends():
+def block_friends():
+    user_id = extract_uid_from_token()
+    if not user_id:
+        return jsonify({"error": "unauthorized"}), 401
+    db = get_db()
+    for other in find_requested_users():
+        if other["user_id"] == user_id:
+            continue
+        set_friend_state(user_id, other["user_id"], BLOCKED)
+        db.execute("DELETE FROM friends WHERE user_id = ? AND friend_id = ? AND state != ?", (other["user_id"], user_id, BLOCKED))
+    db.commit()
     return jsonify({})
 
 @app.route("/v2/notification", methods=["GET"])
 def list_notifications():
-    return jsonify({"notifications": [], "cacheable_cursor": ""})
+    user_id = extract_uid_from_token()
+    if not user_id:
+        return jsonify({"error": "unauthorized"}), 401
+    cursor = to_amount(request.args.get("cacheable_cursor") or request.args.get("cursor") or 0)
+    limit  = min(to_amount(request.args.get("limit", 100)) or 100, 100)
+    rows   = get_db().execute("SELECT * FROM notifications WHERE user_id = ? AND seq > ? ORDER BY seq LIMIT ?",
+                              (user_id, cursor, limit)).fetchall()
+    return jsonify({
+        "notifications": [{
+            "id": r["id"], "subject": r["subject"], "content": r["content"], "code": r["code"],
+            "sender_id": r["sender_id"], "create_time": r["create_time"], "persistent": True,
+        } for r in rows],
+        "cacheable_cursor": str(rows[-1]["seq"] if rows else cursor or ""),
+    })
 
 @app.route("/v2/notification", methods=["DELETE"])
 def delete_notifications():
+    user_id = extract_uid_from_token()
+    if not user_id:
+        return jsonify({"error": "unauthorized"}), 401
+    db = get_db()
+    for nid in request.args.getlist("ids"):
+        db.execute("DELETE FROM notifications WHERE user_id = ? AND id = ?", (user_id, nid))
+    db.commit()
     return jsonify({})
 
 
@@ -2168,7 +2495,7 @@ def purchase_validate():
 
 @app.route("/AddUserToDevMenu", methods=["POST"])
 def add_user_to_dev_menu():
-    if request.headers.get("X-Dev-Secret", "") != DISCORD_DEV_SECRET:
+    if not secret_matches(request.headers.get("X-Dev-Secret", ""), DISCORD_DEV_SECRET):
         return jsonify({"error": "unauthorized"}), 401
     body = safe_json_body(request)
     oculus_username = (body.get("oculus_username") or "").strip()
@@ -2187,7 +2514,7 @@ def add_user_to_dev_menu():
 
 @app.route("/RemoveUserFromDevMenu", methods=["POST"])
 def remove_user_from_dev_menu():
-    if request.headers.get("X-Dev-Secret", "") != DISCORD_DEV_SECRET:
+    if not secret_matches(request.headers.get("X-Dev-Secret", ""), DISCORD_DEV_SECRET):
         return jsonify({"error": "unauthorized"}), 401
     body = safe_json_body(request)
     oculus_username = (body.get("oculus_username") or "").strip()
@@ -2206,12 +2533,13 @@ def remove_user_from_dev_menu():
 
 @app.route("/canIuseDevMenu", methods=["GET"])
 def can_use_dev_menu():
-    allowed = get_client_ip() == DEV_IP
+    allowed = is_dev_ip()
     return jsonify({"allowed": allowed})
 
 @app.route("/v2/rpc/clientBootstrap", methods=["GET", "POST"])
 def client_bootstrap():
     now = int(time.time())
+    scheme   = request.headers.get("X-Forwarded-Proto", request.scheme)
     today    = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     tomorrow = (datetime.now(timezone.utc) + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
     payload  = {
@@ -2224,13 +2552,291 @@ def client_bootstrap():
         "dailyMissions":         ["daily_reward", "daily_sell_items", "daily_kill_monsters"],
         "dailyMissionResetTime": int(tomorrow.timestamp()),
         "vrPresence": {"roomCode": "", "gameMode": 0, "appearOffline": False, "clientVersion": "", "photonVersion": ""},
-        "gameDataURL":           GAME_DATA_URL,
+        "gameDataURL":           GAME_DATA_URL or f"{scheme}://{request.host}/game-data-prod.zip",
     }
     return jsonify({"payload": json.dumps(payload)})
 
 @app.route("/game-data-prod.zip", methods=["GET"])
 def game_data_prod():
     return send_file(GAME_DATA_PATH, mimetype="application/zip")
+
+
+# +-------------------------------------------------------------------------+
+# ✦  BANS, ACTIVITY & LOGIN REWARDS                                        ✦
+# +-------------------------------------------------------------------------+
+
+# A player counts as online if we heard from them this recently.
+ONLINE_SECONDS = 300
+
+def active_ban(user_id):
+    return get_db().execute("SELECT * FROM bans WHERE user_id = ? AND (expires_at = 0 OR expires_at > ?)",
+                            (user_id, int(time.time()))).fetchone()
+
+def ban_response(user_id):
+    ban     = active_ban(user_id)
+    reason  = f" Reason: {ban['reason']}" if ban and ban["reason"] else ""
+    return jsonify({"error": "banned", "message": f"You have been banned from {SERVER_NAME}.{reason}",
+                    "expiresAt": ban["expires_at"] if ban else 0})
+
+def touch_activity(user_id):
+    """Record that a player is active, writing at most once a minute."""
+    db, now = get_db(), int(time.time())
+    row = db.execute("SELECT last_seen FROM activity WHERE user_id = ?", (user_id,)).fetchone()
+    if not row or row["last_seen"] < now - 60:
+        db.execute("INSERT INTO activity (user_id, last_seen) VALUES (?, ?) "
+                   "ON CONFLICT(user_id) DO UPDATE SET last_seen = excluded.last_seen", (user_id, now))
+        db.commit()
+
+@app.before_request
+def check_player():
+    """Bans apply right away, even to players who are already logged in."""
+    user_id = extract_uid_from_token()
+    if not user_id:
+        return None
+    if active_ban(user_id):
+        return ban_response(user_id), 403
+    touch_activity(user_id)
+
+def grant_login_reward(user_id):
+    """Give today's login reward if the player hasn't had it yet (UTC days)."""
+    db        = get_db()
+    now       = datetime.now(timezone.utc)
+    today     = now.strftime("%Y-%m-%d")
+    yesterday = (now - timedelta(days=1)).strftime("%Y-%m-%d")
+    # One statement, so two logins at once can't both collect.
+    cur = db.execute("""
+        INSERT INTO login_streaks (user_id, last_day, streak, best) VALUES (?, ?, 1, 1)
+        ON CONFLICT(user_id) DO UPDATE SET
+            streak   = CASE WHEN last_day = ? THEN streak + 1 ELSE 1 END,
+            best     = MAX(best, CASE WHEN last_day = ? THEN streak + 1 ELSE 1 END),
+            last_day = excluded.last_day
+        WHERE last_day != excluded.last_day
+    """, (user_id, today, yesterday, yesterday))
+    if cur.rowcount and LOGIN_REWARDS:
+        streak = db.execute("SELECT streak FROM login_streaks WHERE user_id = ?", (user_id,)).fetchone()["streak"]
+        reward = LOGIN_REWARDS[min(streak, len(LOGIN_REWARDS)) - 1]
+        add_currency(user_id, **reward)
+        notify(user_id, f"Daily login reward: day {streak}", {"streak": streak, "reward": reward}, NOTIFY_REWARD)
+    db.commit()
+
+
+# +-------------------------------------------------------------------------+
+# ✦  PUBLIC STATUS & LEADERBOARDS                                          ✦
+# +-------------------------------------------------------------------------+
+
+LEADERBOARDS = {
+    "hard":     "SELECT u.username, w.hard_currency AS score FROM wallets w JOIN users u USING (user_id)",
+    "soft":     "SELECT u.username, w.soft_currency AS score FROM wallets w JOIN users u USING (user_id)",
+    "research": "SELECT u.username, w.research_points AS score FROM wallets w JOIN users u USING (user_id)",
+    "fish":     "SELECT u.username, w.fish_currency AS score FROM wallets w JOIN users u USING (user_id)",
+    "streak":   "SELECT u.username, s.best AS score FROM login_streaks s JOIN users u USING (user_id)",
+    "quests":   "SELECT u.username, json_array_length(q.completed) AS score FROM quest_progress q JOIN users u USING (user_id)",
+}
+
+def leaderboard(board, limit=10):
+    rows = get_db().execute(
+        LEADERBOARDS[board] + " WHERE u.user_id NOT IN (SELECT user_id FROM bans WHERE expires_at = 0 OR expires_at > ?)"
+        " ORDER BY score DESC, u.username LIMIT ?", (int(time.time()), limit)).fetchall()
+    return [{"rank": i, "username": r["username"], "score": r["score"]} for i, r in enumerate(rows, 1)]
+
+def server_status():
+    count = lambda sql, *a: get_db().execute(sql, a).fetchone()[0]
+    now   = int(time.time())
+    return {
+        "name": SERVER_NAME, "title": SERVER_TITLE, "version": SERVER_VERSION, "time": now,
+        "players":       count("SELECT COUNT(*) FROM users"),
+        "playersOnline": count("SELECT COUNT(*) FROM activity WHERE last_seen > ?", now - ONLINE_SECONDS),
+        "unlimitedMoney": is_weekend_est(),
+    }
+
+@app.route("/api/status", methods=["GET"])
+def api_status():
+    return jsonify(server_status())
+
+@app.route("/api/leaderboard", methods=["GET"])
+@app.route("/api/leaderboard/<board>", methods=["GET"])
+def api_leaderboard(board="streak"):
+    if board not in LEADERBOARDS:
+        return jsonify({"error": "unknown leaderboard", "available": sorted(LEADERBOARDS)}), 404
+    limit = min(to_amount(request.args.get("limit", 10)) or 10, 100)
+    return jsonify({"board": board, "entries": leaderboard(board, limit)})
+
+PAGE_STYLE = """<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>
+:root{color-scheme:light dark}body{font:16px/1.5 system-ui,sans-serif;max-width:44rem;margin:2rem auto;padding:0 1rem}
+table{border-collapse:collapse;width:100%}td,th{text-align:left;padding:.35rem .5rem;border-bottom:1px solid #8886}
+fieldset{margin:1rem 0;border:1px solid #8886;border-radius:8px}input,button{font:inherit;padding:.35rem .6rem;margin:.2rem 0}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;border:1px solid #8886;border-radius:8px;padding:.75rem}</style>"""
+
+@app.route("/", methods=["GET"])
+def home():
+    return render_template_string("<!doctype html><title>{{ s.name }}</title>" + PAGE_STYLE + """
+<h1>{{ s.name }}</h1><p>{{ s.title }}</p>
+<p><b>{{ s.playersOnline }}</b> online now, <b>{{ s.players }}</b> players total.</p>
+{% for title, rows in boards %}<h2>{{ title }}</h2>
+{% if rows %}<table><tr><th>#</th><th>Player</th><th>Score</th></tr>
+{% for r in rows %}<tr><td>{{ r.rank }}</td><td>{{ r.username }}</td><td>{{ r.score }}</td></tr>{% endfor %}</table>
+{% else %}<p>Nobody yet.</p>{% endif %}{% endfor %}""", s=server_status(), boards=[
+        ("Longest login streaks", leaderboard("streak")), ("Most quests completed", leaderboard("quests"))])
+
+
+# +-------------------------------------------------------------------------+
+# ✦  ADMIN                                                                 ✦
+# +-------------------------------------------------------------------------+
+
+# Open /admin in a browser, or call these with an X-Admin-Secret header.
+
+@app.before_request
+def check_admin():
+    if request.path.startswith("/admin/") and not secret_matches(request.headers.get("X-Admin-Secret", ""), ADMIN_SECRET):
+        return jsonify({"error": "unauthorized"}), 401
+
+def admin_target(body):
+    """Find the player an admin request is about, by username or user ID."""
+    name = str(body.get("player") or "").strip()
+    return get_db().execute("SELECT * FROM users WHERE user_id = ? OR username = ? COLLATE NOCASE ORDER BY update_time DESC LIMIT 1",
+                            (name, name)).fetchone()
+
+@app.route("/admin/players", methods=["GET"])
+def admin_players():
+    rows = get_db().execute("""
+        SELECT u.user_id, u.username, u.create_time, w.soft_currency, w.hard_currency, w.research_points,
+               a.last_seen, (b.user_id IS NOT NULL) AS banned
+        FROM users u LEFT JOIN wallets w USING (user_id) LEFT JOIN activity a USING (user_id)
+        LEFT JOIN bans b ON b.user_id = u.user_id AND (b.expires_at = 0 OR b.expires_at > ?)
+        WHERE instr(lower(u.username), lower(?)) > 0 ORDER BY a.last_seen DESC LIMIT 100
+    """, (int(time.time()), request.args.get("q", ""))).fetchall()
+    return jsonify({"players": [dict(r) for r in rows]})
+
+@app.route("/admin/reports", methods=["GET"])
+def admin_reports():
+    rows = get_db().execute("""
+        SELECT r.id, r.reason, r.created_at, a.username AS reporter, t.username AS target, r.target_user_id
+        FROM user_reports r LEFT JOIN users a ON a.user_id = r.reporter_id LEFT JOIN users t ON t.user_id = r.target_user_id
+        ORDER BY r.id DESC LIMIT 100""").fetchall()
+    return jsonify({"reports": [dict(r) for r in rows]})
+
+@app.route("/admin/ban", methods=["POST"])
+def admin_ban():
+    body   = safe_json_body(request)
+    target = admin_target(body)
+    if not target:
+        return jsonify({"error": "player not found"}), 404
+    # A typo must not silently become a permanent ban.
+    raw = str(body.get("hours") or "0").strip()
+    if not raw.isdigit():
+        return jsonify({"error": "hours must be a whole number (0 = forever)"}), 400
+    hours, now = to_amount(raw), int(time.time())
+    get_db().execute("INSERT OR REPLACE INTO bans (user_id, reason, expires_at, created_at) VALUES (?, ?, ?, ?)",
+                     (target["user_id"], str(body.get("reason") or ""), now + hours * 3600 if hours else 0, now))
+    get_db().commit()
+    return jsonify({"ok": True, "player": target["username"], "hours": hours or "forever"})
+
+@app.route("/admin/unban", methods=["POST"])
+def admin_unban():
+    target = admin_target(safe_json_body(request))
+    if not target:
+        return jsonify({"error": "player not found"}), 404
+    cur = get_db().execute("DELETE FROM bans WHERE user_id = ?", (target["user_id"],))
+    get_db().commit()
+    return jsonify({"ok": True, "player": target["username"], "wasBanned": cur.rowcount > 0})
+
+@app.route("/admin/gift", methods=["POST"])
+def admin_gift():
+    body   = safe_json_body(request)
+    target = admin_target(body)
+    if not target:
+        return jsonify({"error": "player not found"}), 404
+    gift = {k: to_amount(body.get(k) or 0) for k in ("soft", "hard", "research")}
+    if not any(gift.values()):
+        return jsonify({"error": "give at least one of soft, hard, research"}), 400
+    add_currency(target["user_id"], **gift)
+    notify(target["user_id"], f"You got a gift from {SERVER_NAME}!", gift, NOTIFY_REWARD)
+    get_db().commit()
+    return jsonify({"ok": True, "player": target["username"], "gift": gift})
+
+@app.route("/admin/announce", methods=["POST"])
+def admin_announce():
+    message = str(safe_json_body(request).get("message") or "").strip()
+    if not message:
+        return jsonify({"error": "message is empty"}), 400
+    users = get_db().execute("SELECT user_id FROM users").fetchall()
+    for user in users:
+        notify(user["user_id"], message, {"message": message}, NOTIFY_ANNOUNCEMENT)
+    get_db().commit()
+    return jsonify({"ok": True, "sentTo": len(users)})
+
+@app.route("/admin/promos", methods=["GET"])
+def admin_promos():
+    return jsonify({"promos": [dict(r) for r in get_db().execute("SELECT * FROM promo_codes ORDER BY code").fetchall()]})
+
+@app.route("/admin/promo", methods=["POST"])
+def admin_promo():
+    """Create a promo code, or replace the rewards of an existing one."""
+    body  = safe_json_body(request)
+    code  = str(body.get("code") or "").strip().upper()
+    items = body.get("avatarItems") or []
+    if isinstance(items, str):
+        items = [i.strip() for i in items.split(",") if i.strip()]
+    if not code:
+        return jsonify({"error": "code is empty"}), 400
+    unknown = [i for i in items if i not in AVATAR_ITEMS]
+    if unknown:
+        return jsonify({"error": "unknown avatar items", "items": unknown}), 400
+    get_db().execute("""
+        INSERT INTO promo_codes (code, reward_soft, reward_hard, reward_research, reward_avatar_items, max_redemptions)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(code) DO UPDATE SET reward_soft = excluded.reward_soft, reward_hard = excluded.reward_hard,
+            reward_research = excluded.reward_research, reward_avatar_items = excluded.reward_avatar_items,
+            max_redemptions = excluded.max_redemptions, active = 1
+    """, (code, to_amount(body.get("soft") or 0), to_amount(body.get("hard") or 0), to_amount(body.get("research") or 0),
+          json.dumps(items), to_amount(body.get("maxRedemptions") or 0) or -1))
+    get_db().commit()
+    return jsonify({"ok": True, "code": code})
+
+@app.route("/admin/promo/disable", methods=["POST"])
+def admin_promo_disable():
+    code = str(safe_json_body(request).get("code") or "").strip().upper()
+    cur  = get_db().execute("UPDATE promo_codes SET active = 0 WHERE code = ?", (code,))
+    get_db().commit()
+    return jsonify({"ok": True, "code": code}) if cur.rowcount else (jsonify({"error": "code not found"}), 404)
+
+@app.route("/admin", methods=["GET"])
+def admin_page():
+    return render_template_string("<!doctype html><title>{{ name }} admin</title>" + PAGE_STYLE + """
+<h1>{{ name }} admin</h1>
+{% if not enabled %}<p>Admin is off. Set <code>YAACC_ADMIN_SECRET</code> and reload the server.</p>{% else %}
+<label>Admin secret <input id="secret" type="password" autocomplete="current-password"></label>
+<p><button data-get="players">Players</button> <button data-get="reports">Reports</button> <button data-get="promos">Promo codes</button></p>
+<pre id="out" aria-live="polite">Enter the secret, then pick something.</pre>
+{% for path, title, fields in forms %}<form data-post="{{ path }}"><fieldset><legend>{{ title }}</legend>
+{% for f, label in fields %}<label>{{ label }}<br><input name="{{ f }}"></label><br>{% endfor %}
+<button>{{ title }}</button></fieldset></form>{% endfor %}
+<script>
+const out = document.getElementById("out");
+async function call(path, body) {
+  out.textContent = "Working...";
+  try {
+    const res = await fetch("/admin/" + path, {
+      method: body ? "POST" : "GET",
+      headers: {"X-Admin-Secret": document.getElementById("secret").value, "Content-Type": "application/json"},
+      body: body && JSON.stringify(body)});
+    out.textContent = JSON.stringify(await res.json(), null, 2);
+  } catch (e) { out.textContent = "Failed: " + e.message; }
+  out.scrollIntoView({block: "nearest"});
+}
+document.querySelectorAll("[data-get]").forEach(b => b.onclick = () => call(b.dataset.get));
+document.querySelectorAll("[data-post]").forEach(f => f.onsubmit = e => {
+  e.preventDefault(); call(f.dataset.post, Object.fromEntries(new FormData(f)));
+});
+</script>{% endif %}""", name=SERVER_NAME, enabled=bool(ADMIN_SECRET), forms=[
+        ("ban", "Ban", [("player", "Player"), ("reason", "Reason"), ("hours", "Hours (empty = forever)")]),
+        ("unban", "Unban", [("player", "Player")]),
+        ("gift", "Send gift", [("player", "Player"), ("soft", "Soft currency"), ("hard", "Hard currency"), ("research", "Research points")]),
+        ("announce", "Announce", [("message", "Message to everyone")]),
+        ("promo", "Save promo code", [("code", "Code"), ("soft", "Soft currency"), ("hard", "Hard currency"), ("research", "Research points"),
+                                      ("avatarItems", "Avatar item IDs, comma separated"), ("maxRedemptions", "Max uses (empty = no limit)")]),
+        ("promo/disable", "Disable promo code", [("code", "Code")]),
+    ])
 
 
 # +-------------------------------------------------------------------------+
@@ -2265,9 +2871,9 @@ if __name__ == "__main__":
     # Remember to set your env vars (or .env file) before running - see the
     # SERVER CONFIG section near the top of this file for what's needed.
     print("=" * 70)
-    print("  Xera Company Private Server — starting up")
-    print("  BACKEND MADE BY XERA, CREDIT IF USED!")
+    print(f"  {SERVER_NAME} ({SERVER_TITLE}) v{SERVER_VERSION} - starting up")
+    print("  Based on the Xera Company backend by Juelz Irons")
     print("  If you use this, please star the repo — costs nothing, helps a ton:")
     print("  https://github.com/Xera-Games-LLC/Xera-Company-Backend")
     print("=" * 70)
-    app.run(debug=True, host="0.0.0.0", port=5000)
+    app.run(debug=env("DEBUG") == "1", host="0.0.0.0", port=5000)
